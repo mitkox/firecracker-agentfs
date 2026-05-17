@@ -406,7 +406,8 @@ sudo tee "${ROOTFS_DIR}/etc/profile.d/agent-dev.sh" >/dev/null <<'EOF'
 export LANG=C.UTF-8
 export LC_ALL=C.UTF-8
 export GIT_DISABLE_FSYNC=1
-export PATH="/usr/local/cargo/bin:/usr/local/go/bin:/usr/local/bin:${PATH}"
+export npm_config_prefix="/home/dev/.npm-global"
+export PATH="/home/dev/.npm-global/bin:/usr/local/cargo/bin:/usr/local/go/bin:/usr/local/bin:${PATH}"
 
 # Git on AgentFS NFS needs objects on tmpfs (close() fails with mode 0444 on NFS)
 git-clone() {
@@ -448,7 +449,8 @@ fi
 EOF
 
 sudo tee "${ROOTFS_DIR}/home/${VM_USER}/.bashrc" >/dev/null <<'EOF'
-export PATH="/usr/local/cargo/bin:/usr/local/go/bin:/usr/local/bin:${PATH}"
+export npm_config_prefix="/home/dev/.npm-global"
+export PATH="/home/dev/.npm-global/bin:/usr/local/cargo/bin:/usr/local/go/bin:/usr/local/bin:${PATH}"
 export GIT_DISABLE_FSYNC=1
 
 # Git on AgentFS NFS needs objects on tmpfs (close() fails with mode 0444 on NFS)
