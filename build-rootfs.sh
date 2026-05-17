@@ -483,6 +483,41 @@ This is the writable workspace inside the Firecracker VM.
 Clone or copy repositories here if you want them tracked by AgentFS.
 EOF
 
+log "Configuring Pi coding agent"
+sudo mkdir -p "${ROOTFS_DIR}/home/${VM_USER}/.pi/agent"
+sudo tee "${ROOTFS_DIR}/home/${VM_USER}/.pi/agent/models.json" >/dev/null <<'EOF'
+{
+  "providers": {
+    "vllm": {
+      "baseUrl": "http://172.16.0.1:8000/v1",
+      "api": "openai-completions",
+      "apiKey": "vllm-local",
+      "models": [
+        {
+          "id": "mitko",
+          "name": "mitko (local vLLM)",
+          "reasoning": true,
+          "input": ["text"],
+          "contextWindow": 1010000,
+          "maxTokens": 16384,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "compat": {
+            "supportsDeveloperRole": false,
+            "thinkingFormat": "qwen-chat-template"
+          }
+        }
+      ]
+    }
+  }
+}
+EOF
+sudo chown -R "${VM_UID}:${VM_GID}" "${ROOTFS_DIR}/home/${VM_USER}/.pi"
+
 sudo tee "${ROOTFS_DIR}/usr/local/bin/agentvm-netcheck" >/dev/null <<'EOF'
 #!/usr/bin/env bash
 set -u
