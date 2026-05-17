@@ -2,8 +2,10 @@
 bin/
 linux-amazon/
 rootfs/
+kernel
 vmlinux
 vm_config.*.json
 
 .DS_Store
 *.log
+.claude/

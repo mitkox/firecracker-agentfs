@@ -1,17 +1,53 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+detect_default_rootfs_arch() {
+    if command -v dpkg >/dev/null 2>&1; then
+        dpkg --print-architecture
+        return
+    fi
+
+    case "$(uname -m)" in
+        x86_64|amd64)
+            printf '%s\n' "amd64"
+            ;;
+        aarch64|arm64)
+            printf '%s\n' "arm64"
+            ;;
+        *)
+            echo "Error: unsupported host architecture for rootfs build: $(uname -m)" >&2
+            exit 1
+            ;;
+    esac
+}
+
+detect_default_rootfs_mirror() {
+    case "${ROOTFS_ARCH}" in
+        amd64)
+            printf '%s\n' "http://archive.ubuntu.com/ubuntu"
+            ;;
+        arm64)
+            printf '%s\n' "http://ports.ubuntu.com/ubuntu-ports"
+            ;;
+        *)
+            echo "Error: unsupported Ubuntu mirror default for ROOTFS_ARCH=${ROOTFS_ARCH}" >&2
+            exit 1
+            ;;
+    esac
+}
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOTFS_DIR="${ROOTFS_DIR:-${SCRIPT_DIR}/rootfs}"
 ROOTFS_RELEASE="${ROOTFS_RELEASE:-noble}"
-ROOTFS_MIRROR="${ROOTFS_MIRROR:-http://archive.ubuntu.com/ubuntu}"
-ROOTFS_ARCH="${ROOTFS_ARCH:-amd64}"
+ROOTFS_ARCH="${ROOTFS_ARCH:-$(detect_default_rootfs_arch)}"
+ROOTFS_MIRROR="${ROOTFS_MIRROR:-$(detect_default_rootfs_mirror)}"
 VM_USER="${VM_USER:-dev}"
 VM_USER_PASSWORD="${VM_USER_PASSWORD:-dev}"
 VM_HOSTNAME="${VM_HOSTNAME:-agentvm}"
 NODE_MAJOR="${NODE_MAJOR:-20}"
-PI_PACKAGE="${PI_PACKAGE:-@mariozechner/pi-coding-agent@latest}"
+PI_INSTALL_URL="${PI_INSTALL_URL:-https://pi.dev/install.sh}"
 RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-stable}"
+GO_VERSION="${GO_VERSION:-latest}"
 EXTRA_APT_PACKAGES="${EXTRA_APT_PACKAGES:-}"
 EXTRA_NPM_PACKAGES="${EXTRA_NPM_PACKAGES:-}"
 HOST_SSH_DIR="${HOST_SSH_DIR:-${HOME}/.ssh}"
@@ -90,6 +126,12 @@ BASE_APT_PACKAGES=(
     zsh
 )
 
+GO_TOOL_PACKAGES=(
+    "golang.org/x/tools/gopls golang.org/x/tools/gopls"
+    "github.com/go-delve/delve github.com/go-delve/delve/cmd/dlv"
+    "honnef.co/go/tools honnef.co/go/tools/cmd/staticcheck"
+)
+
 log() {
     echo "==> $*"
 }
@@ -119,7 +161,35 @@ umount_chroot() {
 }
 
 chroot_run() {
-    sudo chroot "${ROOTFS_DIR}" /usr/bin/env DEBIAN_FRONTEND=noninteractive bash -lc "$1"
+    sudo LC_ALL=C.UTF-8 LANG=C.UTF-8 LANGUAGE=C.UTF-8 chroot "${ROOTFS_DIR}" /usr/bin/env DEBIAN_FRONTEND=noninteractive bash -lc "$1"
+}
+
+detect_go_arch() {
+    case "${ROOTFS_ARCH}" in
+        amd64|arm64)
+            printf '%s\n' "${ROOTFS_ARCH}"
+            ;;
+        *)
+            echo "Error: unsupported Go architecture for ROOTFS_ARCH=${ROOTFS_ARCH}" >&2
+            exit 1
+            ;;
+    esac
+}
+
+go_latest_stable_version() {
+    local module="$1"
+    local version
+    version="$(
+        curl -fsSL "https://proxy.golang.org/${module}/@v/list" |
+            awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ { print }' |
+            sort -V |
+            tail -n1
+    )"
+    if [ -z "${version}" ]; then
+        echo "Error: failed to resolve latest stable Go module version for ${module}" >&2
+        exit 1
+    fi
+    printf '%s\n' "${version}"
 }
 
 cleanup() {
@@ -168,6 +238,9 @@ if [ -n "${EXTRA_APT_PACKAGES}" ]; then
 fi
 chroot_run "apt-get install -y ${APT_PACKAGE_STRING}"
 
+log "Generating standard locales"
+chroot_run "locale-gen en_US.UTF-8"
+
 log "Adding the GitHub CLI apt repository"
 chroot_run "install -d -m 0755 /etc/apt/keyrings"
 chroot_run "curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg > /etc/apt/keyrings/githubcli-archive-keyring.gpg"
@@ -182,31 +255,95 @@ chroot_run "echo 'deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.n
 log "Installing fast-moving upstream tools"
 chroot_run "apt-get update && apt-get install -y gh nodejs"
 chroot_run "corepack enable || true"
-chroot_run "npm install -g ${PI_PACKAGE}${EXTRA_NPM_PACKAGES:+ ${EXTRA_NPM_PACKAGES}}"
-chroot_run "install -d -m 0755 /usr/local/share"
-chroot_run "tar -C /usr/lib/node_modules -cf /usr/local/share/pi-coding-agent.tar '@mariozechner/pi-coding-agent'"
-sudo tee "${ROOTFS_DIR}/usr/local/bin/pi" >/dev/null <<'EOF'
+if [ -n "${EXTRA_NPM_PACKAGES}" ]; then
+    chroot_run "npm install -g ${EXTRA_NPM_PACKAGES}"
+fi
+
+sudo tee "${ROOTFS_DIR}/usr/local/bin/agentvm-update-pi" >/dev/null <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
-PI_ARCHIVE_PATH="/usr/local/share/pi-coding-agent.tar"
-PI_RUNTIME_DIR="/tmp/pi-package-${UID}"
+PI_INSTALL_URL="${PI_INSTALL_URL:-https://pi.dev/install.sh}"
 
-if [ ! -f "${PI_RUNTIME_DIR}/dist/cli.js" ]; then
-    rm -rf "${PI_RUNTIME_DIR}"
-    mkdir -p "${PI_RUNTIME_DIR}"
-    tar -xf "${PI_ARCHIVE_PATH}" -C "${PI_RUNTIME_DIR}" --strip-components=2 "@mariozechner/pi-coding-agent"
+if [ "$(id -u)" -ne 0 ]; then
+    exec sudo "$0" "$@"
 fi
 
-export PI_PACKAGE_DIR="${PI_RUNTIME_DIR}"
-exec /usr/bin/node "${PI_RUNTIME_DIR}/dist/cli.js" "$@"
+curl -fsSL "${PI_INSTALL_URL}" | sh
+if command -v pi >/dev/null 2>&1; then
+    pi --version
+fi
 EOF
-sudo chmod 0755 "${ROOTFS_DIR}/usr/local/bin/pi"
+sudo chmod 0755 "${ROOTFS_DIR}/usr/local/bin/agentvm-update-pi"
+
+sudo tee "${ROOTFS_DIR}/usr/local/bin/git-clone" >/dev/null <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Git on AgentFS NFS needs objects on tmpfs (close() fails with mode 0444 on NFS)
+# Usage: git-clone <repo> [dir]
+
+repo="$1"
+dir="${2:-$(basename "$repo" .git)}"
+objdir="/tmp/${dir}-objects"
+
+git clone "$repo" "/tmp/$dir"
+cp -a "/tmp/$dir" "/workspace/$dir"
+mv "/workspace/$dir/.git/objects" "$objdir"
+ln -s "$objdir" "/workspace/$dir/.git/objects"
+rm -rf "/tmp/$dir"
+echo "Cloned to /workspace/$dir (objects on tmpfs)"
+EOF
+sudo chmod 0755 "${ROOTFS_DIR}/usr/local/bin/git-clone"
+
+sudo tee "${ROOTFS_DIR}/usr/local/bin/git-init-workspace" >/dev/null <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Usage: git-init-workspace <dir>
+dir="$1"
+objdir="/tmp/${dir}-objects"
+git init "$dir"
+mv "$dir/.git/objects" "$objdir"
+ln -s "$objdir" "$dir/.git/objects"
+echo "Initialized $dir (objects on tmpfs)"
+EOF
+sudo chmod 0755 "${ROOTFS_DIR}/usr/local/bin/git-init-workspace"
+
+chroot_run "PI_INSTALL_URL='${PI_INSTALL_URL}' agentvm-update-pi"
 
 log "Installing Rust toolchain and core Rust developer tools"
 chroot_run "mkdir -p /usr/local/cargo /usr/local/rustup"
 chroot_run "curl -fsSL https://sh.rustup.rs | env CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup sh -s -- -y --no-modify-path --profile default --default-toolchain ${RUST_TOOLCHAIN}"
 chroot_run "env CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup /usr/local/cargo/bin/rustup component add rustfmt clippy rust-analyzer"
+
+log "Installing Go toolchain and core Go developer tools"
+GO_ARCH="$(detect_go_arch)"
+if [ "${GO_VERSION}" = "latest" ]; then
+    GO_DOWNLOAD_QUERY=".[0].files[] | select(.os == \"linux\" and .arch == \"${GO_ARCH}\")"
+else
+    GO_VERSION_NUMBER="${GO_VERSION#go}"
+    GO_DOWNLOAD_QUERY=".[] | select(.version == \"go${GO_VERSION_NUMBER}\") | .files[] | select(.os == \"linux\" and .arch == \"${GO_ARCH}\")"
+fi
+GO_DOWNLOAD_META="$(
+    chroot_run "curl -fsSL 'https://go.dev/dl/?mode=json' | jq -r '${GO_DOWNLOAD_QUERY} | [.filename, .sha256] | @tsv' | head -n1"
+)"
+if [ -z "${GO_DOWNLOAD_META}" ]; then
+    echo "Error: failed to resolve Go ${GO_VERSION} download for linux/${GO_ARCH}" >&2
+    exit 1
+fi
+GO_TARBALL="$(printf '%s\n' "${GO_DOWNLOAD_META}" | cut -f1)"
+GO_SHA256="$(printf '%s\n' "${GO_DOWNLOAD_META}" | cut -f2)"
+chroot_run "curl -fsSLo /tmp/${GO_TARBALL} 'https://go.dev/dl/${GO_TARBALL}'"
+chroot_run "printf '%s  /tmp/%s\n' '${GO_SHA256}' '${GO_TARBALL}' | sha256sum -c -"
+chroot_run "rm -rf /usr/local/go && tar -C /usr/local -xzf /tmp/${GO_TARBALL} && rm -f /tmp/${GO_TARBALL}"
+chroot_run "ln -sf /usr/local/go/bin/go /usr/local/bin/go"
+chroot_run "ln -sf /usr/local/go/bin/gofmt /usr/local/bin/gofmt"
+for tool_spec in "${GO_TOOL_PACKAGES[@]}"; do
+    read -r tool_module tool_package <<<"${tool_spec}"
+    tool_version="$(go_latest_stable_version "${tool_module}")"
+    chroot_run "GOBIN=/usr/local/bin /usr/local/go/bin/go install ${tool_package}@${tool_version}"
+done
 
 log "Installing AgentFS inside the guest"
 chroot_run "mkdir -p /usr/local/cargo"
@@ -259,6 +396,7 @@ sudo tee "${ROOTFS_DIR}/etc/hostname" >/dev/null <<EOF
 ${VM_HOSTNAME}
 EOF
 
+sudo rm -f "${ROOTFS_DIR}/etc/resolv.conf"
 sudo tee "${ROOTFS_DIR}/etc/resolv.conf" >/dev/null <<'EOF'
 nameserver 1.1.1.1
 nameserver 8.8.8.8
@@ -267,7 +405,30 @@ EOF
 sudo tee "${ROOTFS_DIR}/etc/profile.d/agent-dev.sh" >/dev/null <<'EOF'
 export LANG=C.UTF-8
 export LC_ALL=C.UTF-8
-export PATH="/usr/local/cargo/bin:/usr/local/bin:${PATH}"
+export GIT_DISABLE_FSYNC=1
+export PATH="/usr/local/cargo/bin:/usr/local/go/bin:/usr/local/bin:${PATH}"
+
+# Git on AgentFS NFS needs objects on tmpfs (close() fails with mode 0444 on NFS)
+git-clone() {
+    local repo="$1"
+    local dir="${2:-$(basename "$repo" .git)}"
+    local objdir="/tmp/${dir}-objects"
+    git clone "$repo" "/tmp/$dir"
+    cp -a "/tmp/$dir" "/workspace/$dir"
+    mv "/workspace/$dir/.git/objects" "$objdir"
+    ln -s "$objdir" "/workspace/$dir/.git/objects"
+    rm -rf "/tmp/$dir"
+    echo "Cloned to /workspace/$dir (objects on tmpfs)"
+}
+
+git-init-workspace() {
+    local dir="$1"
+    local objdir="/tmp/${dir}-objects"
+    git init "$dir"
+    mv "$dir/.git/objects" "$objdir"
+    ln -s "$objdir" "$dir/.git/objects"
+}
+export -f git-clone git-init-workspace
 export CARGO_HOME="/usr/local/cargo"
 export RUSTUP_HOME="/usr/local/rustup"
 export PIPX_HOME="/opt/pipx"
@@ -287,7 +448,30 @@ fi
 EOF
 
 sudo tee "${ROOTFS_DIR}/home/${VM_USER}/.bashrc" >/dev/null <<'EOF'
-export PATH="/usr/local/cargo/bin:/usr/local/bin:${PATH}"
+export PATH="/usr/local/cargo/bin:/usr/local/go/bin:/usr/local/bin:${PATH}"
+export GIT_DISABLE_FSYNC=1
+
+# Git on AgentFS NFS needs objects on tmpfs (close() fails with mode 0444 on NFS)
+git-clone() {
+    local repo="$1"
+    local dir="${2:-$(basename "$repo" .git)}"
+    local objdir="/tmp/${dir}-objects"
+    git clone "$repo" "/tmp/$dir"
+    cp -a "/tmp/$dir" "/workspace/$dir"
+    mv "/workspace/$dir/.git/objects" "$objdir"
+    ln -s "$objdir" "/workspace/$dir/.git/objects"
+    rm -rf "/tmp/$dir"
+    echo "Cloned to /workspace/$dir (objects on tmpfs)"
+}
+
+git-init-workspace() {
+    local dir="$1"
+    local objdir="/tmp/${dir}-objects"
+    git init "$dir"
+    mv "$dir/.git/objects" "$objdir"
+    ln -s "$objdir" "$dir/.git/objects"
+}
+
 alias ll='ls -alF'
 EOF
 
@@ -297,6 +481,45 @@ This is the writable workspace inside the Firecracker VM.
 Clone or copy repositories here if you want them tracked by AgentFS.
 EOF
 
+sudo tee "${ROOTFS_DIR}/usr/local/bin/agentvm-netcheck" >/dev/null <<'EOF'
+#!/usr/bin/env bash
+set -u
+
+fail=0
+
+check() {
+    local label="$1"
+    shift
+    printf '==> %s\n' "${label}"
+    if "$@"; then
+        return 0
+    fi
+    fail=1
+    return 0
+}
+
+ip -brief addr show eth0 || true
+ip route || true
+printf '\n'
+
+check "host TAP reachable" ping -c 1 -W 2 172.16.0.1
+check "public IP reachable" ping -c 1 -W 2 1.1.1.1
+check "DNS works" getent hosts registry.npmjs.org
+check "HTTPS works" curl -fsS --connect-timeout 5 https://pi.dev/install.sh >/dev/null
+
+if [ "${1:-}" = "--apt" ]; then
+    check "apt update works" sudo -n apt-get update
+fi
+
+if [ "${fail}" -ne 0 ]; then
+    echo "Network check failed." >&2
+    exit 1
+fi
+
+echo "Network check passed."
+EOF
+sudo chmod 0755 "${ROOTFS_DIR}/usr/local/bin/agentvm-netcheck"
+
 sudo tee "${ROOTFS_DIR}/etc/motd" >/dev/null <<EOF
 AgentFS Firecracker Developer VM
 
@@ -304,10 +527,13 @@ Preinstalled tools:
   - git / gh
   - node / npm / pi
   - rustup / cargo / rustc / clippy / rustfmt / rust-analyzer
+  - go / gofmt / gopls / dlv / staticcheck
   - python / pip / pipx / uv / pytest / mypy / black / ruff / ipython
   - agentfs
   - ripgrep / fd / bat / jq / tmux / neovim / clang / cmake / gdb / pkg-config
 
+Network check: agentvm-netcheck
+Update Pi: sudo agentvm-update-pi
 Workspace: /workspace
 User: ${VM_USER} (passwordless sudo)
 SSH: ssh ${VM_USER}@172.16.0.2
@@ -317,8 +543,9 @@ EOF
 sudo tee "${ROOTFS_DIR}/etc/agentvm-release" >/dev/null <<EOF
 base_os=ubuntu:${ROOTFS_RELEASE}
 node_channel=${NODE_MAJOR}.x
-pi_package=${PI_PACKAGE}
+pi_install_url=${PI_INSTALL_URL}
 rust_toolchain=${RUST_TOOLCHAIN}
+go_version=${GO_VERSION}
 vm_user=${VM_USER}
 ssh_password=${VM_USER_PASSWORD}
 built_at=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -326,32 +553,54 @@ EOF
 
 sudo tee "${ROOTFS_DIR}/init" >/dev/null <<EOF
 #!/bin/bash
-set -euo pipefail
+set -uo pipefail
 
-mountpoint -q /proc || mount -t proc proc /proc
-mountpoint -q /sys || mount -t sysfs sysfs /sys
-mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
+warn() {
+    echo "Warning: \$*" >&2
+}
+
+cmdline_value() {
+    local key="\$1"
+    tr ' ' '\n' </proc/cmdline | awk -F= -v key="\${key}" '\$1 == key { print \$2; exit }'
+}
+
+mountpoint -q /proc || mount -t proc proc /proc || warn "failed to mount /proc"
+mountpoint -q /sys || mount -t sysfs sysfs /sys || warn "failed to mount /sys"
+mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev || warn "failed to mount /dev"
 mkdir -p /dev/pts
-mountpoint -q /dev/pts || mount -t devpts devpts /dev/pts
+mountpoint -q /dev/pts || mount -t devpts devpts /dev/pts || warn "failed to mount /dev/pts"
 mkdir -p /run /tmp
-mountpoint -q /run || mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
-mountpoint -q /tmp || mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /tmp
-hostname "${VM_HOSTNAME}"
+mountpoint -q /run || mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run || warn "failed to mount /run"
+mountpoint -q /tmp || mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /tmp || warn "failed to mount /tmp"
+hostname "${VM_HOSTNAME}" || warn "failed to set hostname"
 ip link set lo up 2>/dev/null || true
 ip link set eth0 up 2>/dev/null || true
+AGENTVM_GATEWAY="\$(cmdline_value agentvm_gateway || true)"
+AGENTVM_DNS="\$(cmdline_value agentvm_dns || true)"
+if [ -n "\${AGENTVM_GATEWAY}" ]; then
+    ip route replace default via "\${AGENTVM_GATEWAY}" dev eth0 2>/dev/null || true
+fi
+if [ -n "\${AGENTVM_DNS}" ]; then
+    rm -f /etc/resolv.conf
+    : >/etc/resolv.conf
+    IFS=',' read -r -a dns_servers <<<"\${AGENTVM_DNS}"
+    for dns_server in "\${dns_servers[@]}"; do
+        [ -n "\${dns_server}" ] && printf 'nameserver %s\n' "\${dns_server}" >>/etc/resolv.conf
+    done
+fi
 mkdir -p /run/sshd
 install -d -m 0700 /run/ssh-hostkeys
-[ -f /run/ssh-hostkeys/ssh_host_rsa_key ] || ssh-keygen -q -N '' -t rsa -f /run/ssh-hostkeys/ssh_host_rsa_key
-[ -f /run/ssh-hostkeys/ssh_host_ecdsa_key ] || ssh-keygen -q -N '' -t ecdsa -f /run/ssh-hostkeys/ssh_host_ecdsa_key
-[ -f /run/ssh-hostkeys/ssh_host_ed25519_key ] || ssh-keygen -q -N '' -t ed25519 -f /run/ssh-hostkeys/ssh_host_ed25519_key
+[ -f /run/ssh-hostkeys/ssh_host_rsa_key ] || ssh-keygen -q -N '' -t rsa -f /run/ssh-hostkeys/ssh_host_rsa_key || warn "failed to generate rsa host key"
+[ -f /run/ssh-hostkeys/ssh_host_ecdsa_key ] || ssh-keygen -q -N '' -t ecdsa -f /run/ssh-hostkeys/ssh_host_ecdsa_key || warn "failed to generate ecdsa host key"
+[ -f /run/ssh-hostkeys/ssh_host_ed25519_key ] || ssh-keygen -q -N '' -t ed25519 -f /run/ssh-hostkeys/ssh_host_ed25519_key || warn "failed to generate ed25519 host key"
 if ! /usr/sbin/sshd \
     -o HostKey=/run/ssh-hostkeys/ssh_host_rsa_key \
     -o HostKey=/run/ssh-hostkeys/ssh_host_ecdsa_key \
     -o HostKey=/run/ssh-hostkeys/ssh_host_ed25519_key; then
-    echo "Warning: sshd failed to start" >&2
+    warn "sshd failed to start"
 fi
 
-cat /etc/motd
+cat /etc/motd || true
 echo
 
 if id -u "${VM_USER}" >/dev/null 2>&1; then
@@ -382,6 +631,34 @@ chroot_run "chown '${VM_USER}:${VM_USER}' /home/${VM_USER}/.bash_profile /home/$
 if [ -d "${ROOTFS_DIR}/home/${VM_USER}/.ssh" ]; then
     chroot_run "chown -R '${VM_USER}:${VM_USER}' /home/${VM_USER}/.ssh"
 fi
+
+log "Verifying installed developer tooling"
+chroot_run "git --version"
+chroot_run "git lfs version"
+chroot_run "gh --version | head -n1"
+chroot_run "python --version"
+chroot_run "python3 -m pip --version"
+chroot_run "uv --version"
+chroot_run "pytest --version"
+chroot_run "mypy --version"
+chroot_run "black --version"
+chroot_run "ruff --version"
+chroot_run "ipython --version"
+chroot_run "rustup --version"
+chroot_run "rustc --version"
+chroot_run "cargo --version"
+chroot_run "cargo clippy --version"
+chroot_run "rustfmt --version"
+chroot_run "rust-analyzer --version"
+chroot_run "go version"
+chroot_run "printf 'package main\n' >/tmp/gofmt-check.go && gofmt -l /tmp/gofmt-check.go >/dev/null && rm -f /tmp/gofmt-check.go"
+chroot_run "gopls version"
+chroot_run "dlv version | head -n1"
+chroot_run "staticcheck -version"
+chroot_run "node --version"
+chroot_run "npm --version"
+chroot_run "agentfs --version"
+chroot_run "pi --version"
 
 log "Cleaning package caches"
 chroot_run "apt-get clean && rm -rf /var/lib/apt/lists/* /root/.npm /tmp/* /var/tmp/*"

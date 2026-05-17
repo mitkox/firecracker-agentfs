@@ -4,9 +4,85 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KERNEL_DIR="${KERNEL_DIR:-${SCRIPT_DIR}/linux-amazon}"
 KERNEL_TAG="${KERNEL_TAG:-microvm-kernel-6.1.167-27.319.amzn2023}"
+KERNEL_ARCH="${KERNEL_ARCH:-}"
 
 log() {
     echo "==> $*"
+}
+
+detect_kernel_arch() {
+    case "$(uname -m)" in
+        x86_64|amd64)
+            printf '%s\n' "x86_64"
+            ;;
+        aarch64|arm64)
+            printf '%s\n' "arm64"
+            ;;
+        *)
+            echo "Error: unsupported host architecture for kernel build: $(uname -m)" >&2
+            exit 1
+            ;;
+    esac
+}
+
+kernel_make_args() {
+    case "${KERNEL_ARCH}" in
+        x86_64)
+            return 0
+            ;;
+        arm64)
+            printf '%s\n' "ARCH=arm64"
+            ;;
+        *)
+            echo "Error: unsupported KERNEL_ARCH=${KERNEL_ARCH}; expected x86_64 or arm64" >&2
+            exit 1
+            ;;
+    esac
+}
+
+kernel_defconfig() {
+    case "${KERNEL_ARCH}" in
+        x86_64)
+            printf '%s\n' "x86_64_defconfig"
+            ;;
+        arm64)
+            printf '%s\n' "defconfig"
+            ;;
+        *)
+            echo "Error: unsupported KERNEL_ARCH=${KERNEL_ARCH}; expected x86_64 or arm64" >&2
+            exit 1
+            ;;
+    esac
+}
+
+kernel_build_target() {
+    case "${KERNEL_ARCH}" in
+        x86_64)
+            printf '%s\n' "vmlinux"
+            ;;
+        arm64)
+            printf '%s\n' "Image"
+            ;;
+        *)
+            echo "Error: unsupported KERNEL_ARCH=${KERNEL_ARCH}; expected x86_64 or arm64" >&2
+            exit 1
+            ;;
+    esac
+}
+
+kernel_output_path() {
+    case "${KERNEL_ARCH}" in
+        x86_64)
+            printf '%s\n' "${KERNEL_DIR}/vmlinux"
+            ;;
+        arm64)
+            printf '%s\n' "${KERNEL_DIR}/arch/arm64/boot/Image"
+            ;;
+        *)
+            echo "Error: unsupported KERNEL_ARCH=${KERNEL_ARCH}; expected x86_64 or arm64" >&2
+            exit 1
+            ;;
+    esac
 }
 
 install_build_deps() {
@@ -45,10 +121,15 @@ prepare_sources() {
 
 configure_kernel() {
     log "Configuring kernel for Firecracker + developer tooling"
+    local make_args=()
+    local defconfig
+    mapfile -t make_args < <(kernel_make_args)
+    defconfig="$(kernel_defconfig)"
+
     if [ -f .config ]; then
         echo "Using existing .config"
     else
-        make x86_64_defconfig
+        make "${make_args[@]}" "${defconfig}"
     fi
 
     ./scripts/config --disable SYSTEM_TRUSTED_KEYRING
@@ -66,6 +147,11 @@ configure_kernel() {
     ./scripts/config --enable VIRTIO_MMIO
     ./scripts/config --enable VIRTIO_NET
     ./scripts/config --disable BLK_DEV_INTEGRITY
+
+    if [ "${KERNEL_ARCH}" = "arm64" ]; then
+        ./scripts/config --enable EFI
+        ./scripts/config --enable EFI_STUB
+    fi
 
     ./scripts/config --enable DEVTMPFS
     ./scripts/config --enable DEVTMPFS_MOUNT
@@ -101,21 +187,31 @@ configure_kernel() {
     ./scripts/config --enable SECCOMP
     ./scripts/config --disable DEBUG_STACK_USAGE
 
-    make olddefconfig
+    make "${make_args[@]}" olddefconfig
 }
 
 build_kernel() {
-    log "Building vmlinux"
-    make -j"$(nproc)" vmlinux CC="gcc -std=gnu11"
+    local build_target
+    local make_args=()
+    build_target="$(kernel_build_target)"
+    log "Building ${build_target}"
+    mapfile -t make_args < <(kernel_make_args)
+    make "${make_args[@]}" -j"$(nproc)" "${build_target}" CC="gcc -std=gnu11"
 }
 
 install_build_deps
 prepare_sources
 
 cd "${KERNEL_DIR}"
+KERNEL_ARCH="${KERNEL_ARCH:-$(detect_kernel_arch)}"
+log "Using kernel architecture ${KERNEL_ARCH}"
 configure_kernel
 build_kernel
 
 cd "${SCRIPT_DIR}"
-ln -sf "${KERNEL_DIR}/vmlinux" vmlinux
-log "Done. Kernel available at ${KERNEL_DIR}/vmlinux"
+KERNEL_IMAGE_PATH="$(kernel_output_path)"
+ln -sf "${KERNEL_IMAGE_PATH}" kernel
+if [ "${KERNEL_ARCH}" = "x86_64" ]; then
+    ln -sf "${KERNEL_IMAGE_PATH}" vmlinux
+fi
+log "Done. Kernel available at ${KERNEL_IMAGE_PATH}"

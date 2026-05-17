@@ -3,11 +3,12 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOTFS_DIR="${ROOTFS_DIR:-${SCRIPT_DIR}/rootfs}"
-KERNEL_PATH="${KERNEL_PATH:-${SCRIPT_DIR}/linux-amazon/vmlinux}"
+KERNEL_PATH="${KERNEL_PATH:-${SCRIPT_DIR}/kernel}"
 LOCAL_BIN_DIR="${LOCAL_BIN_DIR:-${SCRIPT_DIR}/bin}"
 
 FIRECRACKER_VERSION="${FIRECRACKER_VERSION:-v1.15.1}"
 AGENTFS_VERSION="${AGENTFS_VERSION:-0.6.4}"
+FIRECRACKER_ARCH="${FIRECRACKER_ARCH:-}"
 
 FIRECRACKER_BIN="${FIRECRACKER_BIN:-}"
 AGENTFS_BIN="${AGENTFS_BIN:-}"
@@ -25,6 +26,7 @@ VM_SUBNET="${VM_SUBNET:-172.16.0.0/24}"
 HOST_IFACE="${HOST_IFACE:-$(ip route show default | awk '/default/ {print $5; exit}')}"
 NFS_PORT="${NFS_PORT:-11111}"
 HOST_LOOPBACK_PORTS="${HOST_LOOPBACK_PORTS:-8000:8010}"
+GUEST_DNS="${GUEST_DNS:-1.1.1.1,8.8.8.8}"
 
 VM_HOSTNAME="${VM_HOSTNAME:-agentvm}"
 VM_VCPUS="${VM_VCPUS:-4}"
@@ -52,7 +54,23 @@ die() {
     exit 1
 }
 
+detect_firecracker_arch() {
+    case "$(uname -m)" in
+        x86_64|amd64)
+            printf '%s\n' "x86_64"
+            ;;
+        aarch64|arm64)
+            printf '%s\n' "aarch64"
+            ;;
+        *)
+            die "Unsupported host architecture for Firecracker: $(uname -m)"
+            ;;
+    esac
+}
+
 resolve_firecracker_bin() {
+    FIRECRACKER_ARCH="${FIRECRACKER_ARCH:-$(detect_firecracker_arch)}"
+
     if [ -n "${FIRECRACKER_BIN}" ]; then
         [ -x "${FIRECRACKER_BIN}" ] || die "FIRECRACKER_BIN is set but not executable: ${FIRECRACKER_BIN}"
         return
@@ -70,21 +88,23 @@ resolve_firecracker_bin() {
         warn "Host firecracker is ${system_version:-unknown}; using ${FIRECRACKER_VERSION} for this VM."
     fi
 
-    FIRECRACKER_BIN="${LOCAL_BIN_DIR}/firecracker-${FIRECRACKER_VERSION}"
+    FIRECRACKER_BIN="${LOCAL_BIN_DIR}/firecracker-${FIRECRACKER_VERSION}-${FIRECRACKER_ARCH}"
     if [ -x "${FIRECRACKER_BIN}" ]; then
         return
     fi
 
-    log "Downloading Firecracker ${FIRECRACKER_VERSION}"
+    log "Downloading Firecracker ${FIRECRACKER_VERSION} for ${FIRECRACKER_ARCH}"
     mkdir -p "${LOCAL_BIN_DIR}"
     (
         cd "${LOCAL_BIN_DIR}"
-        curl -fsSL -o "firecracker-${FIRECRACKER_VERSION}.tgz" \
-            "https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}/firecracker-${FIRECRACKER_VERSION}-x86_64.tgz"
-        tar xf "firecracker-${FIRECRACKER_VERSION}.tgz"
-        mv "release-${FIRECRACKER_VERSION}-x86_64/firecracker-${FIRECRACKER_VERSION}-x86_64" "${FIRECRACKER_BIN}"
+        local artifact="firecracker-${FIRECRACKER_VERSION}-${FIRECRACKER_ARCH}.tgz"
+        curl -fsSLO "https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}/${artifact}"
+        curl -fsSLO "https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}/${artifact}.sha256.txt"
+        sha256sum -c "${artifact}.sha256.txt"
+        tar xf "${artifact}"
+        mv "release-${FIRECRACKER_VERSION}-${FIRECRACKER_ARCH}/firecracker-${FIRECRACKER_VERSION}-${FIRECRACKER_ARCH}" "${FIRECRACKER_BIN}"
         chmod +x "${FIRECRACKER_BIN}"
-        rm -rf "release-${FIRECRACKER_VERSION}-x86_64" "firecracker-${FIRECRACKER_VERSION}.tgz"
+        rm -rf "release-${FIRECRACKER_VERSION}-${FIRECRACKER_ARCH}" "${artifact}" "${artifact}.sha256.txt"
     )
 }
 
@@ -111,6 +131,10 @@ ensure_requirements() {
     [ -d "${ROOTFS_DIR}" ] || die "Rootfs not found at ${ROOTFS_DIR}. Run ./build-rootfs.sh first."
     [ -f "${BASE_STAMP_FILE}" ] || die "Rootfs at ${ROOTFS_DIR} is missing etc/agentvm-release. Rebuild it with ./build-rootfs.sh."
     [ -n "${HOST_IFACE}" ] || die "Could not determine the host uplink interface. Set HOST_IFACE explicitly."
+    [ -e /dev/kvm ] || die "/dev/kvm does not exist. Enable KVM virtualization in BIOS/UEFI and load the host kvm module."
+    if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+        die "Current user cannot read/write /dev/kvm. Fix with: sudo usermod -aG kvm $(id -un), then log out/in; or for this session: sudo setfacl -m u:$(id -un):rw /dev/kvm"
+    fi
 }
 
 compute_base_stamp() {
@@ -231,7 +255,7 @@ create_vm_config() {
 {
   "boot-source": {
     "kernel_image_path": "${KERNEL_PATH}",
-    "boot_args": "console=ttyS0 reboot=k panic=1 pci=off ${boot_verbosity_args} ip=${VM_IP}::${HOST_TAP_IP}:255.255.255.0:${VM_HOSTNAME}:eth0:off root=/dev/nfs nfsroot=${HOST_TAP_IP}:/,nfsvers=3,tcp,nolock,port=${NFS_PORT},mountport=${NFS_PORT} rw init=/init"
+    "boot_args": "console=ttyS0 reboot=k panic=1 pci=off ${boot_verbosity_args} ip=${VM_IP}::${HOST_TAP_IP}:255.255.255.0:${VM_HOSTNAME}:eth0:off agentvm_gateway=${HOST_TAP_IP} agentvm_dns=${GUEST_DNS} root=/dev/nfs nfsroot=${HOST_TAP_IP}:/,nfsvers=3,tcp,nolock,nocto,port=${NFS_PORT},mountport=${NFS_PORT} rw init=/init"
   },
   "drives": [],
   "network-interfaces": [

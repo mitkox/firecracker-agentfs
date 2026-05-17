@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 ROOTFS_DIR="${ROOTFS_DIR:-${SCRIPT_DIR}/rootfs}"
-KERNEL_PATH="${KERNEL_PATH:-${SCRIPT_DIR}/linux-amazon/vmlinux}"
+KERNEL_PATH="${KERNEL_PATH:-${SCRIPT_DIR}/kernel}"
 AGENTFS_DIR="${SCRIPT_DIR}/.agentfs"
 
 BUILD_KERNEL_MODE="${BUILD_KERNEL_MODE:-auto}"

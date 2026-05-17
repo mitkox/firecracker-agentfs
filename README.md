@@ -2,19 +2,21 @@
 
 This project runs a Firecracker microVM whose root filesystem is served from an AgentFS overlay over NFS.
 
-This repository contains the build and launch scripts only. Generated artifacts such as `rootfs/`, `linux-amazon/`, `.agentfs/`, `vmlinux`, and temporary `vm_config.*.json` files are intentionally excluded from version control.
+This repository contains the build and launch scripts only. Generated artifacts such as `rootfs/`, `linux-amazon/`, `.agentfs/`, `kernel`, `vmlinux`, and temporary `vm_config.*.json` files are intentionally excluded from version control.
 
 ## The Stack
 
-- Guest rootfs: Ubuntu 24.04 `noble`, built with `debootstrap`
+- Guest rootfs: Ubuntu 24.04 `noble`, built with `debootstrap` for the host Debian architecture by default
+- Guest mirror: `archive.ubuntu.com` on `amd64`, `ports.ubuntu.com/ubuntu-ports` on `arm64`
 - Guest kernel: Amazon Linux microVM kernel tag `microvm-kernel-6.1.167-27.319.amzn2023`
-- Firecracker target: `v1.15.1`
+- Firecracker target: `v1.15.1` for the host architecture by default
 - AgentFS target: `v0.6.4`
-- Pi: `@mariozechner/pi-coding-agent@latest` from npm
+- Pi: official installer from `https://pi.dev/install.sh`
+- Go: latest stable release from `go.dev` by default
 
 ## How It Works
 
-1. `build-kernel.sh` clones the Amazon Linux kernel repo and builds `vmlinux`.
+1. `build-kernel.sh` clones the Amazon Linux kernel repo and builds the Firecracker kernel image.
 2. `build-rootfs.sh` bootstraps an Ubuntu rootfs and installs developer tooling into it.
 3. `firecracker.sh` creates or reuses an AgentFS overlay in `.agentfs/<agent-id>.db`.
 4. `firecracker.sh` exports that overlay over NFS using the host `agentfs` binary.
@@ -31,6 +33,7 @@ The practical effect is:
 You need these on the host:
 - Ubuntu or another Linux host with `sudo`
 - KVM / Firecracker support
+- read/write access to `/dev/kvm`, usually by being in the `kvm` group
 - `agentfs` installed on the host and available on `PATH`
 - package install permissions for `apt`, `debootstrap`, TAP setup, and `iptables`
 
@@ -39,6 +42,18 @@ You need these on the host:
 The launcher expects:
 - host uplink interface detectable from `ip route show default`
 - `iptables` available for NAT
+
+If Firecracker reports `/dev/kvm` permission errors, add your user to the `kvm` group and start a new login session:
+
+```bash
+sudo usermod -aG kvm "$USER"
+```
+
+For an immediate one-session fix without logging out:
+
+```bash
+sudo setfacl -m "u:$USER:rw" /dev/kvm
+```
 
 ## Host/Guest Boundary
 
@@ -88,6 +103,13 @@ Rust toolchain:
 - `rustfmt`
 - `rust-analyzer`
 
+Go toolchain:
+- `go`
+- `gofmt`
+- `gopls`
+- `dlv`
+- `staticcheck`
+
 Python toolchain:
 - `python3`
 - `python3-dev`
@@ -106,8 +128,22 @@ Node / agent tooling:
 - `npm`
 - `pi`
 - guest `agentfs`
+- `agentvm-netcheck`
+- `agentvm-update-pi`
 
-`pi` is wrapped to extract a prebuilt package archive into `/tmp/pi-package-<uid>` on first launch, which avoids walking the NFS-backed package tree at runtime.
+Pi is installed with the official installer:
+
+```bash
+curl -fsSL https://pi.dev/install.sh | sh
+```
+
+To refresh Pi inside a running VM without rebuilding the rootfs:
+
+```bash
+sudo agentvm-update-pi
+```
+
+As of May 14, 2026, npm reports the latest `@earendil-works/pi-coding-agent` version as `0.74.0`.
 
 Relevant development libraries installed in the guest:
 - `libssl-dev`
@@ -161,9 +197,9 @@ chmod +x build-kernel.sh build-rootfs.sh firecracker.sh
 ```
 
 What those scripts do:
-- `build-kernel.sh` installs host build deps with `apt`, clones the Amazon Linux kernel, enables Firecracker/NFS/dev-friendly kernel options, and builds `vmlinux`
+- `build-kernel.sh` installs host build deps with `apt`, clones the Amazon Linux kernel, enables Firecracker/NFS/dev-friendly kernel options, builds `vmlinux` on x86_64 or `arch/arm64/boot/Image` on arm64, and updates the `./kernel` symlink
 - if `linux-amazon/` already exists and is clean, `build-kernel.sh` will switch it to the requested `KERNEL_TAG` automatically
-- `build-rootfs.sh` installs host-side bootstrap deps, recreates `./rootfs`, bootstraps Ubuntu `noble`, installs guest packages, Rust, Python tools, Pi, and guest AgentFS, then writes `/init` and guest profile files
+- `build-rootfs.sh` installs host-side bootstrap deps, recreates `./rootfs`, bootstraps Ubuntu `noble`, installs guest packages, Rust, Go, Python tools, Pi, and guest AgentFS, verifies the toolchain commands, then writes `/init` and guest profile files
 
 ## Run
 
@@ -216,13 +252,32 @@ If the guest boots successfully, you should land directly in an interactive shel
 SSH from the host:
 
 ```bash
-ssh dev@172.16.0.2
+./login.sh
 ```
 
 Default password:
 
 ```text
 dev
+```
+
+The VM must already be running in another terminal:
+
+```bash
+./run.sh
+```
+
+You can also run one command inside the VM:
+
+```bash
+./login.sh -- go version
+./login.sh -- gh --version
+```
+
+Manual SSH still works:
+
+```bash
+ssh dev@172.16.0.2
 ```
 
 To use a different password:
@@ -258,6 +313,41 @@ HOST_LOOPBACK_PORTS=3000,5173 ./run.sh
 HOST_LOOPBACK_PORTS= ./run.sh
 ```
 
+## Guest Internet And Packages
+
+The launcher enables host NAT for the VM subnet and passes explicit guest DNS/default-route settings through the kernel command line. The default DNS servers are `1.1.1.1` and `8.8.8.8`.
+
+Start the VM:
+
+```bash
+sudo setfacl -m "u:$USER:rw" /dev/kvm
+RESET_AGENTFS=1 ./run.sh --build-rootfs
+```
+
+In another terminal:
+
+```bash
+./login.sh
+agentvm-netcheck --apt
+```
+
+Install packages normally from inside the VM:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y <package>
+npm install -g <package>
+cargo install <crate>
+go install <module>@latest
+uv tool install <package>
+```
+
+If DNS needs to use your network's resolver:
+
+```bash
+GUEST_DNS=9.9.9.9,1.1.1.1 ./run.sh
+```
+
 ## Persistence Model
 
 - Base image: `./rootfs`
@@ -272,6 +362,7 @@ The launcher hashes `rootfs/etc/agentvm-release` and refuses to silently reuse a
 
 - `vm_config.json` is not checked in anymore; it is generated as a temporary file at launch time.
 - If the host `firecracker` binary is missing or on the wrong version, `firecracker.sh` downloads `v1.15.1` into `./bin/`.
+- On `x86_64` hosts the launcher downloads the x86_64 Firecracker artifact; on `aarch64` hosts it downloads the aarch64 artifact.
 - The host `agentfs` binary is not auto-installed by the launcher. Install it yourself first.
 - The launcher warns if the host `agentfs` version does not match the expected target version.
 - The guest rootfs is served from AgentFS over NFSv3.
@@ -289,8 +380,11 @@ Build-time:
 RESET_AGENTFS=1 ./run.sh --build-rootfs my-agent
 NODE_MAJOR=20 ./build-rootfs.sh
 RUST_TOOLCHAIN=stable ./build-rootfs.sh
+GO_VERSION=latest ./build-rootfs.sh
 VM_USER=dev VM_USER_PASSWORD=dev VM_HOSTNAME=agentvm ./build-rootfs.sh
+ROOTFS_ARCH=arm64 ./build-rootfs.sh
 KERNEL_TAG=microvm-kernel-6.1.167-27.319.amzn2023 ./build-kernel.sh
+KERNEL_ARCH=arm64 ./build-kernel.sh
 ```
 
 Run-time:
@@ -301,6 +395,7 @@ HOST_IFACE=wlp194s0 ./firecracker.sh
 TAP_DEV=fc-tap1 HOST_TAP_IP=172.16.1.1 VM_IP=172.16.1.2 VM_SUBNET=172.16.1.0/24 ./firecracker.sh
 NFS_PORT=11112 ./firecracker.sh
 GUEST_KERNEL_QUIET=1 ./firecracker.sh
+GUEST_DNS=9.9.9.9,1.1.1.1 ./firecracker.sh
 ```
 
 Available environment knobs used by the scripts:
@@ -313,8 +408,9 @@ Available environment knobs used by the scripts:
   - `VM_USER_PASSWORD`
   - `VM_HOSTNAME`
   - `NODE_MAJOR`
-  - `PI_PACKAGE`
+  - `PI_INSTALL_URL`
   - `RUST_TOOLCHAIN`
+  - `GO_VERSION`
   - `EXTRA_APT_PACKAGES`
   - `EXTRA_NPM_PACKAGES`
   - `HOST_SSH_DIR`
@@ -324,11 +420,13 @@ Available environment knobs used by the scripts:
 - `build-kernel.sh`
   - `KERNEL_DIR`
   - `KERNEL_TAG`
+  - `KERNEL_ARCH`
 - `firecracker.sh`
   - `ROOTFS_DIR`
   - `KERNEL_PATH`
   - `LOCAL_BIN_DIR`
   - `FIRECRACKER_VERSION`
+  - `FIRECRACKER_ARCH`
   - `AGENTFS_VERSION`
   - `FIRECRACKER_BIN`
   - `AGENTFS_BIN`
@@ -339,6 +437,7 @@ Available environment knobs used by the scripts:
   - `HOST_IFACE`
   - `NFS_PORT`
   - `HOST_LOOPBACK_PORTS`
+  - `GUEST_DNS`
   - `VM_HOSTNAME`
   - `VM_VCPUS`
   - `VM_MEM_MIB`
