@@ -6,12 +6,12 @@ This repository contains the build and launch scripts only. Generated artifacts 
 
 ## The Stack
 
-- Guest rootfs: Ubuntu 24.04 `noble`, built with `debootstrap` for the host Debian architecture by default
+- Guest rootfs: Ubuntu 26.04 LTS `resolute`, built with `debootstrap` for the host Debian architecture by default
 - Guest mirror: `archive.ubuntu.com` on `amd64`, `ports.ubuntu.com/ubuntu-ports` on `arm64`
 - Guest kernel: Amazon Linux microVM kernel tag `microvm-kernel-6.1.167-27.319.amzn2023`
 - Firecracker target: `v1.15.1` for the host architecture by default
 - AgentFS target: `v0.6.4`
-- Pi: official installer from `https://pi.dev/install.sh`
+- Pi: npm package `@earendil-works/pi-coding-agent`, installed unattended
 - Go: latest stable release from `go.dev` by default
 
 ## How It Works
@@ -31,17 +31,27 @@ The practical effect is:
 ## Host Requirements
 
 You need these on the host:
-- Ubuntu or another Linux host with `sudo`
+- Ubuntu 26.04 or another Linux host with `sudo`
 - KVM / Firecracker support
 - read/write access to `/dev/kvm`, usually by being in the `kvm` group
 - `agentfs` installed on the host and available on `PATH`
 - package install permissions for `apt`, `debootstrap`, TAP setup, and `iptables`
 
 `build-rootfs.sh`, `build-kernel.sh`, and `firecracker.sh` all require `sudo`.
+Before a long first build, prime sudo in your terminal so package installs and
+TAP setup do not stop halfway through waiting for a password:
+
+```bash
+sudo -v
+```
 
 The launcher expects:
 - host uplink interface detectable from `ip route show default`
 - `iptables` available for NAT
+- host architecture `x86_64`/`amd64` or `aarch64`/`arm64`
+
+On AMD x86_64 hosts such as Strix Halo, make sure SVM/virtualization is enabled
+in firmware. The launcher will try to load `kvm_amd` if `/dev/kvm` is missing.
 
 If Firecracker reports `/dev/kvm` permission errors, add your user to the `kvm` group and start a new login session:
 
@@ -66,7 +76,8 @@ Host-side:
 Guest-side:
 - Ubuntu userspace
 - developer tools
-- `/workspace`
+- `/home/dev` as tmpfs for user config/caches
+- `/workspace` as the AgentFS-backed audited work area
 - `sshd`
 - outbound access to GitHub, npm, and Ubuntu mirrors through host NAT
 
@@ -131,10 +142,10 @@ Node / agent tooling:
 - `agentvm-netcheck`
 - `agentvm-update-pi`
 
-Pi is installed with the official installer:
+Pi is installed unattended with npm:
 
 ```bash
-curl -fsSL https://pi.dev/install.sh | sh
+sudo npm install -g --no-fund --no-audit --progress=false @earendil-works/pi-coding-agent
 ```
 
 To refresh Pi inside a running VM without rebuilding the rootfs:
@@ -143,7 +154,15 @@ To refresh Pi inside a running VM without rebuilding the rootfs:
 sudo agentvm-update-pi
 ```
 
-As of May 14, 2026, npm reports the latest `@earendil-works/pi-coding-agent` version as `0.74.0`.
+By default, `build-rootfs.sh` syncs host Pi config from `~/.pi` into the guest
+user's `~/.pi`, excluding session history and npm cache directories. This
+copies files such as `auth.json`, `models.json`, `settings.json`, prompts,
+themes, skills, and keybindings.
+
+After syncing, the guest `models.json` is normalized for VM networking: Pi uses
+`mitko-fast` at `http://172.16.0.1:8000/v1` and `mitko-big` at
+`http://172.16.0.1:8001/v1`. DeepSeek is intentionally not written or enabled
+inside the guest.
 
 Relevant development libraries installed in the guest:
 - `libssl-dev`
@@ -199,7 +218,12 @@ chmod +x build-kernel.sh build-rootfs.sh firecracker.sh
 What those scripts do:
 - `build-kernel.sh` installs host build deps with `apt`, clones the Amazon Linux kernel, enables Firecracker/NFS/dev-friendly kernel options, builds `vmlinux` on x86_64 or `arch/arm64/boot/Image` on arm64, and updates the `./kernel` symlink
 - if `linux-amazon/` already exists and is clean, `build-kernel.sh` will switch it to the requested `KERNEL_TAG` automatically
-- `build-rootfs.sh` installs host-side bootstrap deps, recreates `./rootfs`, bootstraps Ubuntu `noble`, installs guest packages, Rust, Go, Python tools, Pi, and guest AgentFS, verifies the toolchain commands, then writes `/init` and guest profile files
+- `build-rootfs.sh` installs host-side bootstrap deps, recreates `./rootfs`, bootstraps Ubuntu `resolute`, installs guest packages, Rust, Go, Python tools, Pi, and guest AgentFS, verifies the toolchain commands, then writes `/init` and guest profile files
+
+If an older or stale base already exists, `run.sh` auto-rebuilds the rootfs when
+the expected Ubuntu release, unattended Pi package, synced Pi config fingerprint,
+managed SSH login stamp, or tmpfs runtime-home stamp does not match
+`rootfs/etc/agentvm-release`.
 
 ## Run
 
@@ -255,7 +279,8 @@ SSH from the host:
 ./login.sh
 ```
 
-Default password:
+`login.sh` uses the managed key at `.agentfs/dev_ed25519` by default. If you use
+manual SSH and are prompted for a password, the default password is:
 
 ```text
 dev
@@ -288,6 +313,7 @@ RESET_AGENTFS=1 ./run.sh --build-rootfs my-agent
 ```
 
 If host SSH public keys exist in `~/.ssh/*.pub` at rootfs build time, they are copied into the guest user's `authorized_keys`.
+The rootfs build also creates `.agentfs/<user>_ed25519`, adds its public key to the guest, and `login.sh` uses that key automatically.
 
 ## Reaching Host Localhost Services
 
@@ -331,6 +357,12 @@ In another terminal:
 agentvm-netcheck --apt
 ```
 
+Or run the complete host plus guest validation:
+
+```bash
+./validate.sh --guest --apt
+```
+
 Install packages normally from inside the VM:
 
 ```bash
@@ -341,6 +373,18 @@ cargo install <crate>
 go install <module>@latest
 uv tool install <package>
 ```
+
+Clone repositories directly in the default working directory:
+
+```bash
+cd /workspace
+git clone <repo>
+```
+
+`/workspace` stays on AgentFS so writes are auditable with `agentfs diff`.
+The guest `git` wrapper automatically stores `.git` metadata for clones under
+`/workspace` in `/tmp/gitdirs`, avoiding NFS fsync/object-file issues while
+keeping source files in the audited worktree.
 
 If DNS needs to use your network's resolver:
 
@@ -353,6 +397,12 @@ GUEST_DNS=9.9.9.9,1.1.1.1 ./run.sh
 - Base image: `./rootfs`
 - Overlay DB: `.agentfs/<agent-id>.db`
 - Base stamp: `.agentfs/<agent-id>.base-stamp`
+
+Use this from the host to inspect audited workspace and filesystem changes:
+
+```bash
+agentfs diff <agent-id>
+```
 
 The launcher hashes `rootfs/etc/agentvm-release` and refuses to silently reuse an overlay against a changed base rootfs. If the base image changed, either:
 - use a new agent id, or
@@ -379,9 +429,15 @@ Build-time:
 ./run.sh --build-rootfs
 RESET_AGENTFS=1 ./run.sh --build-rootfs my-agent
 NODE_MAJOR=20 ./build-rootfs.sh
+PI_NPM_PACKAGE=@earendil-works/pi-coding-agent ./build-rootfs.sh
+HOST_PI_DIR="$HOME/.pi" SYNC_HOST_PI_CONFIG=1 ./build-rootfs.sh
+PI_MODEL_HOST=172.16.0.1 PI_FAST_PORT=8000 PI_BIG_PORT=8001 ./build-rootfs.sh
+ROOTFS_RELEASE=resolute ./build-rootfs.sh
+ROOTFS_DNS="1.1.1.1 8.8.8.8" ./build-rootfs.sh
 RUST_TOOLCHAIN=stable ./build-rootfs.sh
 GO_VERSION=latest ./build-rootfs.sh
 VM_USER=dev VM_USER_PASSWORD=dev VM_HOSTNAME=agentvm ./build-rootfs.sh
+VM_SSH_KEY_PATH=.agentfs/dev_ed25519 ./build-rootfs.sh
 ROOTFS_ARCH=arm64 ./build-rootfs.sh
 KERNEL_TAG=microvm-kernel-6.1.167-27.319.amzn2023 ./build-kernel.sh
 KERNEL_ARCH=arm64 ./build-kernel.sh
@@ -392,7 +448,7 @@ Run-time:
 ```bash
 VM_VCPUS=4 VM_MEM_MIB=4096 ./firecracker.sh
 HOST_IFACE=wlp194s0 ./firecracker.sh
-TAP_DEV=fc-tap1 HOST_TAP_IP=172.16.1.1 VM_IP=172.16.1.2 VM_SUBNET=172.16.1.0/24 ./firecracker.sh
+TAP_DEV=fc-tap1 HOST_TAP_IP=172.16.1.1 HOST_TAP_CIDR=172.16.1.1/24 VM_IP=172.16.1.2 VM_SUBNET=172.16.1.0/24 ./firecracker.sh
 NFS_PORT=11112 ./firecracker.sh
 GUEST_KERNEL_QUIET=1 ./firecracker.sh
 GUEST_DNS=9.9.9.9,1.1.1.1 ./firecracker.sh
@@ -408,15 +464,27 @@ Available environment knobs used by the scripts:
   - `VM_USER_PASSWORD`
   - `VM_HOSTNAME`
   - `NODE_MAJOR`
-  - `PI_INSTALL_URL`
+  - `PI_NPM_PACKAGE`
   - `RUST_TOOLCHAIN`
   - `GO_VERSION`
   - `EXTRA_APT_PACKAGES`
   - `EXTRA_NPM_PACKAGES`
   - `HOST_SSH_DIR`
+  - `HOST_PI_DIR`
+  - `SYNC_HOST_PI_CONFIG`
+  - `PI_MODEL_HOST`
+  - `PI_FAST_PORT`
+  - `PI_BIG_PORT`
+  - `VM_SSH_KEY_PATH`
+  - `ROOTFS_DNS`
 - `run.sh`
   - `BUILD_KERNEL_MODE`
   - `BUILD_ROOTFS_MODE`
+  - `PI_NPM_PACKAGE`
+  - `SYNC_HOST_PI_CONFIG`
+  - `PI_MODEL_HOST`
+  - `PI_FAST_PORT`
+  - `PI_BIG_PORT`
 - `build-kernel.sh`
   - `KERNEL_DIR`
   - `KERNEL_TAG`
@@ -432,6 +500,7 @@ Available environment knobs used by the scripts:
   - `AGENTFS_BIN`
   - `TAP_DEV`
   - `HOST_TAP_IP`
+  - `HOST_TAP_CIDR`
   - `VM_IP`
   - `VM_SUBNET`
   - `HOST_IFACE`

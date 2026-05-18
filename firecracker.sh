@@ -21,6 +21,7 @@ BASE_STAMP_PATH="${AGENTFS_DIR}/${AGENT_ID}.base-stamp"
 
 TAP_DEV="${TAP_DEV:-fc-tap0}"
 HOST_TAP_IP="${HOST_TAP_IP:-172.16.0.1}"
+HOST_TAP_CIDR="${HOST_TAP_CIDR:-${HOST_TAP_IP}/24}"
 VM_IP="${VM_IP:-172.16.0.2}"
 VM_SUBNET="${VM_SUBNET:-172.16.0.0/24}"
 HOST_IFACE="${HOST_IFACE:-$(ip route show default | awk '/default/ {print $5; exit}')}"
@@ -52,6 +53,10 @@ warn() {
 die() {
     echo "Error: $*" >&2
     exit 1
+}
+
+require_command() {
+    command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
 }
 
 detect_firecracker_arch() {
@@ -127,10 +132,41 @@ resolve_agentfs_bin() {
 }
 
 ensure_requirements() {
+    require_command awk
+    require_command curl
+    require_command ip
+    require_command iptables
+    require_command pkill
+    require_command sha256sum
+    require_command sudo
+    require_command sysctl
+    require_command tar
+
     [ -f "${KERNEL_PATH}" ] || die "Kernel not found at ${KERNEL_PATH}. Run ./build-kernel.sh first."
     [ -d "${ROOTFS_DIR}" ] || die "Rootfs not found at ${ROOTFS_DIR}. Run ./build-rootfs.sh first."
     [ -f "${BASE_STAMP_FILE}" ] || die "Rootfs at ${ROOTFS_DIR} is missing etc/agentvm-release. Rebuild it with ./build-rootfs.sh."
     [ -n "${HOST_IFACE}" ] || die "Could not determine the host uplink interface. Set HOST_IFACE explicitly."
+
+    case "$(uname -m)" in
+        x86_64|amd64)
+            if ! grep -Eq '(^| )(svm|vmx)( |$)' /proc/cpuinfo 2>/dev/null; then
+                warn "CPU virtualization flags were not visible in /proc/cpuinfo. Firecracker needs KVM virtualization enabled."
+            fi
+            if [ ! -e /dev/kvm ]; then
+                if grep -Eq '(^| )svm( |$)' /proc/cpuinfo 2>/dev/null; then
+                    sudo modprobe kvm_amd 2>/dev/null || true
+                elif grep -Eq '(^| )vmx( |$)' /proc/cpuinfo 2>/dev/null; then
+                    sudo modprobe kvm_intel 2>/dev/null || true
+                fi
+            fi
+            ;;
+        aarch64|arm64)
+            if [ ! -e /dev/kvm ]; then
+                sudo modprobe kvm 2>/dev/null || true
+            fi
+            ;;
+    esac
+
     [ -e /dev/kvm ] || die "/dev/kvm does not exist. Enable KVM virtualization in BIOS/UEFI and load the host kvm module."
     if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
         die "Current user cannot read/write /dev/kvm. Fix with: sudo usermod -aG kvm $(id -un), then log out/in; or for this session: sudo setfacl -m u:$(id -un):rw /dev/kvm"
@@ -178,7 +214,7 @@ prepare_agentfs_overlay() {
 setup_tap() {
     sudo ip link del "${TAP_DEV}" 2>/dev/null || true
     sudo ip tuntap add dev "${TAP_DEV}" mode tap
-    sudo ip addr add "${HOST_TAP_IP}/24" dev "${TAP_DEV}"
+    sudo ip addr add "${HOST_TAP_CIDR}" dev "${TAP_DEV}"
     sudo ip link set "${TAP_DEV}" up
 }
 
@@ -312,4 +348,5 @@ start_agentfs_nfs
 create_vm_config
 
 log "Launching Firecracker (${VM_VCPUS} vCPU, ${VM_MEM_MIB} MiB)"
+log "Guest networking: ${VM_IP} via ${HOST_TAP_IP} on ${TAP_DEV}; DNS ${GUEST_DNS}; NAT out ${HOST_IFACE}"
 "${FIRECRACKER_BIN}" --no-api --config-file "${VM_CONFIG}" --level "${FIRECRACKER_LOG_LEVEL}"

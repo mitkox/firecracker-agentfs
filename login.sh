@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 VM_USER="${VM_USER:-dev}"
 VM_IP="${VM_IP:-172.16.0.2}"
 VM_SSH_PORT="${VM_SSH_PORT:-22}"
 VM_SSH_WAIT_TIMEOUT="${VM_SSH_WAIT_TIMEOUT:-60}"
 VM_SSH_CONNECT_TIMEOUT="${VM_SSH_CONNECT_TIMEOUT:-2}"
 TAP_DEV="${TAP_DEV:-fc-tap0}"
+VM_SSH_KEY_PATH="${VM_SSH_KEY_PATH:-${SCRIPT_DIR}/.agentfs/${VM_USER}_ed25519}"
+VM_SSH_BATCH_MODE="${VM_SSH_BATCH_MODE:-0}"
 
 usage() {
     cat <<'EOF'
@@ -21,6 +25,8 @@ Environment:
   VM_SSH_WAIT_TIMEOUT=60      Seconds to wait for SSH
   VM_SSH_CONNECT_TIMEOUT=2    Per-attempt SSH timeout
   TAP_DEV=fc-tap0             Host TAP device created by firecracker.sh
+  VM_SSH_KEY_PATH=.agentfs/dev_ed25519
+  VM_SSH_BATCH_MODE=0         Set to 1 to fail instead of prompting
 
 Examples:
   ./login.sh
@@ -90,8 +96,20 @@ if ! wait_for_ssh; then
     die "VM network is up, but SSH did not become reachable within ${VM_SSH_WAIT_TIMEOUT}s. Check the ./run.sh terminal for guest boot errors."
 fi
 
+SSH_IDENTITY_ARGS=()
+if [ -f "${VM_SSH_KEY_PATH}" ]; then
+    SSH_IDENTITY_ARGS=(-i "${VM_SSH_KEY_PATH}" -o IdentitiesOnly=yes)
+fi
+
+SSH_BATCH_ARGS=()
+if [ "${VM_SSH_BATCH_MODE}" = "1" ]; then
+    SSH_BATCH_ARGS=(-o BatchMode=yes)
+fi
+
 exec ssh \
     -tt \
+    "${SSH_IDENTITY_ARGS[@]}" \
+    "${SSH_BATCH_ARGS[@]}" \
     -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null \
     -o LogLevel=ERROR \

@@ -89,7 +89,7 @@ install_build_deps() {
     log "Installing kernel build dependencies"
     sudo apt-get update -qq
     sudo apt-get install -y -qq \
-        bc bison build-essential cpio flex kmod libelf-dev libssl-dev rsync tar xz-utils >/dev/null
+        bc bison build-essential cpio dwarves flex kmod libelf-dev libssl-dev rsync tar xz-utils >/dev/null
 }
 
 prepare_sources() {
